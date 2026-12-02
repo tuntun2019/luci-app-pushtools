@@ -1,0 +1,135 @@
+name: Build luci-app-pushplus (ipk + apk, multi-arch)
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+env:
+  PKG_NAME: luci-app-pushplus
+  APK_KEY_NAME: pushplus-repo
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        branch: [ "23.05.4", "25.12.0" ]
+        arch: [ "x86_64", "aarch64_cortex-a53", "aarch64_generic" ]
+        include:
+          - branch: "23.05.4"
+            type: ipk
+            ext: tar.xz
+            sdk_base: https://downloads.openwrt.org/releases/23.05.4/targets
+          - branch: "25.12.0"
+            type: apk
+            ext: tar.zst
+            sdk_base: https://downloads.openwrt.org/releases/25.12.0/targets
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+        path: package/${{ env.PKG_NAME }}
+
+      - name: Install host tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y zstd curl wget
+          # apk-tools 用于 25.12 apk 包签名；不可用时签名步骤会跳过
+          sudo apt-get install -y apk-tools || true
+
+      - name: Resolve SDK target
+        id: sdk
+        run: |
+          case "${{ matrix.arch }}" in
+            x86_64)
+              SUBPATH="x86/64"; TOKEN="x86-64" ;;
+            aarch64_cortex-a53|aarch64_generic)
+              SUBPATH="armsr/armv8"; TOKEN="armsr-armv8" ;;
+            *) echo "unknown arch"; exit 1 ;;
+          esac
+          echo "subpath=$SUBPATH" >> "$GITHUB_OUTPUT"
+          echo "token=$TOKEN" >> "$GITHUB_OUTPUT"
+
+          INDEX=$(curl -s "${{ matrix.sdk_base }}/$SUBPATH/")
+          SDK=$(echo "$INDEX" | grep -oE "openwrt-sdk-[^\"]*${TOKEN}[^\"]*\.${{ matrix.ext }}" | head -1)
+          [ -z "$SDK" ] && { echo "SDK not found"; exit 1; }
+          echo "sdk=$SDK" >> "$GITHUB_OUTPUT"
+          echo "url=${{ matrix.sdk_base }}/$SUBPATH/$SDK" >> "$GITHUB_OUTPUT"
+
+      - name: Download & extract SDK
+        run: |
+          wget -q "${{ steps.sdk.outputs.url }}"
+          case "${{ matrix.ext }}" in
+            tar.xz) tar -xf "${{ steps.sdk.outputs.sdk }}" ;;
+            tar.zst) zstd -d -c "${{ steps.sdk.outputs.sdk }}" | tar -xf - ;;
+          esac
+          SDK_DIR=$(basename "${{ steps.sdk.outputs.sdk }}" .${{ matrix.ext }})
+          echo "sdk_dir=$SDK_DIR" >> "$GITHUB_OUTPUT"
+
+      - name: Compile package
+        run: |
+          cd "${{ steps.sdk.outputs.sdk_dir }}"
+          cp -r ../package/${{ env.PKG_NAME }} ./package/
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+          make defconfig
+          make package/${{ env.PKG_NAME }}/compile V=s
+
+      - name: Collect package
+        id: pkg
+        run: |
+          cd "${{ steps.sdk.outputs.sdk_dir }}"
+          if [ "${{ matrix.type }}" = "ipk" ]; then
+            PKG=$(find bin -name "${{ env.PKG_NAME }}*.ipk" | head -1)
+          else
+            PKG=$(find bin -name "${{ env.PKG_NAME }}*.apk" | head -1)
+          fi
+          [ -z "$PKG" ] && { echo "package not found"; exit 1; }
+          echo "pkg=$PKG" >> "$GITHUB_OUTPUT"
+          mkdir -p ../out
+          cp "$PKG" ../out/
+
+      - name: APK RSA sign & build index (apk only)
+        if: matrix.type == 'apk' && secrets.APK_PRIVKEY != ''
+        working-directory: out
+        run: |
+          echo "${{ secrets.APK_PRIVKEY }}" > privkey.rsa
+          echo "${{ secrets.APK_PUBKEY }}" > "${{ env.APK_KEY_NAME }}.pub"
+          PKG=$(basename "${{ steps.pkg.outputs.pkg }}")
+          apk sign --key privkey.rsa --pubkey "${{ env.APK_KEY_NAME }}.pub" "$PKG"
+          mkdir -p repo
+          cp "$PKG" "${{ env.APK_KEY_NAME }}.pub" repo/
+          apk index -o repo/APKINDEX.tar.gz repo/*.apk
+          apk sign --key privkey.rsa --pubkey "${{ env.APK_KEY_NAME }}.pub" repo/APKINDEX.tar.gz
+          rm -f privkey.rsa
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.PKG_NAME }}-${{ matrix.branch }}-${{ matrix.arch }}-${{ matrix.type }}
+          path: out/
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: all/
+      - name: Collect release files
+        run: |
+          mkdir -p release
+          find all -type f \( -name "*.ipk" -o -name "*.apk" -o -name "*.pub" -o -name "APKINDEX.tar.gz" \) \
+            -exec cp {} release/ \;
+          ls -la release/
+      - name: Create Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release/*
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
